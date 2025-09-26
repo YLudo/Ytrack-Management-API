@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -29,6 +30,33 @@ type CampusChild struct {
 	Id    int    `json:"id"`
 	Name  string `json:"name"`
 	Index int    `json:"index"`
+}
+
+type Progress struct {
+	Id      int     `json:"id"`
+	Path    string  `json:"path"`
+	Grade   float64 `json:"grade"`
+	IsDone  bool    `json:"isDone"`
+	EventId int     `json:"eventId"`
+	Object  struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
+	} `json:"object"`
+}
+
+type QuestProgress struct {
+	Id                 int     `json:"id"`
+	Name               string  `json:"name"`
+	Completion         float64 `json:"completion"`
+	CompletedExercises int     `json:"completedExercises"`
+	TotalExercises     int     `json:"totalExercises"`
+}
+
+type CourseProgress struct {
+	Id         int             `json:"id"`
+	Name       string          `json:"name"`
+	Completion float64         `json:"completion"`
+	Quests     []QuestProgress `json:"quests"`
 }
 
 func GetCampus(campusName string) (Campus, error) {
@@ -50,7 +78,7 @@ func GetCampus(campusName string) (Campus, error) {
 	if err != nil {
 		return Campus{}, err
 	}
-	// catch the panic that occurs when the campusName is not found
+
 	defer func() {
 		if r := recover(); r != nil {
 			log.Fatal("The campus name was not found, check the platform configuration file")
@@ -83,7 +111,6 @@ type Course struct {
 	Campus string `json:"campus"`
 }
 
-// Function to read query from a file
 func loadQueryFromFile(filename string) (string, error) {
 	content, err := os.ReadFile(filename)
 	if err != nil {
@@ -172,6 +199,168 @@ func RemoveUserFromCourse(userId int, courseId int, client *ApiInterface.Client)
 	return nil
 }
 
+func GetUserProgressForEvents(userId int, eventIds []int, client *ApiInterface.Client) ([]Progress, error) {
+	query, err := loadQueryFromFile("queries/get_user_progress.graphql")
+	if err != nil {
+		return nil, err
+	}
+
+	variables := map[string]interface{}{
+		"userId": userId,
+	}
+
+	if len(eventIds) > 0 {
+		variables["eventIds"] = eventIds
+	}
+
+	data, err := client.Run(query, variables)
+	if err != nil {
+		return nil, err
+	}
+
+	var progresses []Progress
+	progressData, ok := data["progress"].([]interface{})
+	if !ok {
+		return []Progress{}, nil
+	}
+
+	for _, v := range progressData {
+		p := v.(map[string]interface{})
+		obj := p["object"].(map[string]interface{})
+
+		progresses = append(progresses, Progress{
+			Id:      int(p["id"].(float64)),
+			Path:    p["path"].(string),
+			Grade:   p["grade"].(float64),
+			IsDone:  p["isDone"].(bool),
+			EventId: int(p["eventId"].(float64)),
+			Object: struct {
+				Name string `json:"name"`
+				Type string `json:"type"`
+			}{
+				Name: obj["name"].(string),
+				Type: obj["type"].(string),
+			},
+		})
+	}
+
+	return progresses, nil
+}
+
+func parsePath(path string) (courseName, questName string, err error) {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) < 3 {
+		return "", "", fmt.Errorf("invalid progress path format: %s", path)
+	}
+	return parts[1], parts[2], nil
+}
+
+func GetUserCoursesWithProgress(userId int, client *ApiInterface.Client, campusData map[string]interface{}) ([]CourseProgress, error) {
+	userCourses, err := GetUserCourses("yskills", userId, client)
+	if err != nil {
+		return nil, fmt.Errorf("could not get user courses: %w", err)
+	}
+	if len(userCourses) == 0 {
+		return []CourseProgress{}, nil
+	}
+
+	var courseEventIds []int
+	for _, course := range userCourses {
+		courseEventIds = append(courseEventIds, course.Id)
+	}
+
+	allProgressRecords, err := GetUserProgressForEvents(userId, courseEventIds, client)
+	if err != nil {
+		return nil, fmt.Errorf("could not get user progress for events: %w", err)
+	}
+
+	progressCounts := make(map[string]map[string]int)
+	for _, progress := range allProgressRecords {
+		if !progress.IsDone {
+			continue
+		}
+
+		courseName, questName, err := parsePath(progress.Path)
+		if err != nil {
+			log.Printf("Skipping progress record with invalid path '%s': %v", progress.Path, err)
+			continue
+		}
+
+		if _, ok := progressCounts[courseName]; !ok {
+			progressCounts[courseName] = make(map[string]int)
+		}
+		progressCounts[courseName][questName]++
+	}
+
+	var coursesProgress []CourseProgress
+	allCampusCourses := campusData["children"].(map[string]interface{})
+
+	for _, userCourse := range userCourses {
+		courseData, ok := allCampusCourses[userCourse.Name].(map[string]interface{})
+		if !ok {
+			log.Printf("Course '%s' not found in campus data, skipping.", userCourse.Name)
+			continue
+		}
+
+		courseProgress := CourseProgress{
+			Id:     userCourse.Id,
+			Name:   userCourse.Name,
+			Quests: []QuestProgress{},
+		}
+
+		var totalCourseExercises, completedCourseExercises int
+		quests, ok := courseData["children"].(map[string]interface{})
+		if !ok {
+			log.Printf("No children (quests) found for course '%s', skipping.", userCourse.Name)
+			continue
+		}
+
+		for questKey, questInterface := range quests {
+			quest := questInterface.(map[string]interface{})
+			if quest["type"].(string) != "quest" {
+				continue
+			}
+
+			questChildren, ok := quest["children"].(map[string]interface{})
+			if !ok {
+				questChildren = make(map[string]interface{})
+			}
+
+			totalQuestExercises := len(questChildren)
+			if totalQuestExercises == 0 {
+				continue
+			}
+
+			completedCount := 0
+			if courseQuests, ok := progressCounts[userCourse.Name]; ok {
+				if count, ok := courseQuests[questKey]; ok {
+					completedCount = count
+				}
+			}
+
+			questProgress := QuestProgress{
+				Id:                 int(quest["id"].(float64)),
+				Name:               quest["name"].(string),
+				TotalExercises:     totalQuestExercises,
+				CompletedExercises: completedCount,
+				Completion:         (float64(completedCount) / float64(totalQuestExercises)) * 100,
+			}
+			courseProgress.Quests = append(courseProgress.Quests, questProgress)
+
+			totalCourseExercises += totalQuestExercises
+			completedCourseExercises += completedCount
+		}
+
+		if totalCourseExercises > 0 {
+			courseProgress.Completion = (float64(completedCourseExercises) / float64(totalCourseExercises)) * 100
+		}
+
+		coursesProgress = append(coursesProgress, courseProgress)
+	}
+
+	return coursesProgress, nil
+}
+
 func ExtractId(token string) (int, error) {
 	payload, err := ApiInterface.Decode(token)
 	if err != nil {
@@ -233,8 +422,6 @@ func main() {
 		log.Fatal(errr)
 	}
 
-	// API
-
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		returnJson(w, "Welcome to the Ytrack Manager API")
 	})
@@ -244,7 +431,6 @@ func main() {
 	})
 
 	http.HandleFunc("/campus", func(w http.ResponseWriter, r *http.Request) {
-		// print the campus information in json format
 		campus, err := GetCampus(platformConfig.CampusName)
 		if err != nil {
 			returnJsonError(w, err, http.StatusInternalServerError)
@@ -272,19 +458,19 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		// read the x-token header
+
 		token := r.Header.Get("x-token")
 		if token == "" {
 			returnJsonError(w, errors.New("x-token header is missing"), http.StatusBadRequest)
 			return
 		}
-		// extract the user id from the token
+
 		id, err := ExtractId(token)
 		if err != nil {
 			returnJsonError(w, err, http.StatusBadRequest)
 			return
 		}
-		// get the user name
+
 		firstName, lastName, err := GetUserNames(id, client)
 		if err != nil {
 			returnJsonError(w, err, http.StatusInternalServerError)
@@ -306,13 +492,13 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		// read the x-token header
+
 		token := r.Header.Get("x-token")
 		if token == "" {
 			returnJsonError(w, errors.New("x-token header is missing"), http.StatusBadRequest)
 			return
 		}
-		// extract the user roles from the token
+
 		roles, err := ExtractRoles(token)
 		if err != nil {
 			returnJsonError(w, err, http.StatusBadRequest)
@@ -332,13 +518,13 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		// read the x-token header
+
 		token := r.Header.Get("x-token")
 		if token == "" {
 			returnJsonError(w, errors.New("x-token header is missing"), http.StatusBadRequest)
 			return
 		}
-		// extract the user id from the token
+
 		id, err := ExtractId(token)
 		if err != nil {
 			returnJsonError(w, err, http.StatusBadRequest)
@@ -358,31 +544,44 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		// add a delay to test the loading spinner
-		time.Sleep(500 * time.Millisecond)
-		// read the x-token header
+
 		token := r.Header.Get("x-token")
 		if token == "" {
 			returnJsonError(w, errors.New("x-token header is missing"), http.StatusBadRequest)
 			return
 		}
-		// extract the user id from the token
-		id, err := ExtractId(token)
+		userId, err := ExtractId(token)
 		if err != nil {
 			returnJsonError(w, err, http.StatusBadRequest)
 			return
 		}
-		// get the user courses
-		courses, err := GetUserCourses(platformConfig.CampusName, id, client)
+
+		resp, err := http.Get("https://ytrack.learn.ynov.com/api/object/yskills")
 		if err != nil {
-			returnJsonError(w, err, http.StatusInternalServerError)
+			returnJsonError(w, fmt.Errorf("failed to fetch campus data: %w", err), http.StatusInternalServerError)
 			return
 		}
-		if len(courses) == 0 {
-			returnJson(w, []string{})
-		} else {
-			returnJson(w, courses)
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			returnJsonError(w, fmt.Errorf("failed to read campus response body: %w", err), http.StatusInternalServerError)
+			return
 		}
+
+		var campusData map[string]interface{}
+		if err := json.Unmarshal(body, &campusData); err != nil {
+			returnJsonError(w, fmt.Errorf("failed to unmarshal campus data: %w", err), http.StatusInternalServerError)
+			return
+		}
+
+		progressData, err := GetUserCoursesWithProgress(userId, client, campusData)
+		if err != nil {
+			returnJsonError(w, fmt.Errorf("failed to get courses with progress: %w", err), http.StatusInternalServerError)
+			return
+		}
+
+		returnJson(w, progressData)
 	})
 
 	http.HandleFunc("/user/availableCourses", func(w http.ResponseWriter, r *http.Request) {
@@ -392,33 +591,33 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		// add a delay to test the loading spinner
+
 		time.Sleep(500 * time.Millisecond)
-		// read the x-token header
+
 		token := r.Header.Get("x-token")
 		if token == "" {
 			returnJsonError(w, errors.New("x-token header is missing"), http.StatusBadRequest)
 			return
 		}
-		// extract the user id from the token
+
 		id, err := ExtractId(token)
 		if err != nil {
 			returnJsonError(w, err, http.StatusBadRequest)
 			return
 		}
-		// get the campus courses
+		
 		courses, err := GetCampusCourses(platformConfig.CampusName, client)
 		if err != nil {
 			returnJsonError(w, err, http.StatusInternalServerError)
 			return
 		}
-		// get the user courses
+		
 		userCourses, err := GetUserCourses(platformConfig.CampusName, id, client)
 		if err != nil {
 			returnJsonError(w, err, http.StatusInternalServerError)
 			return
 		}
-		// filter the campus courses to get the available courses
+		
 		var availableCourses []Course
 		for _, course := range courses {
 			found := false
@@ -457,19 +656,19 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		// read the x-token header
+		
 		token := r.Header.Get("x-token")
 		if token == "" {
 			returnJsonError(w, errors.New("x-token header is missing"), http.StatusBadRequest)
 			return
 		}
-		// extract the user userId from the token
+		
 		userId, err := ExtractId(token)
 		if err != nil {
 			returnJsonError(w, err, http.StatusBadRequest)
 			return
 		}
-		// get the course userId from the request body
+		
 		var body struct {
 			CourseId int `json:"courseId"`
 		}
@@ -498,19 +697,19 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		// read the x-token header
+		
 		token := r.Header.Get("x-token")
 		if token == "" {
 			returnJsonError(w, errors.New("x-token header is missing"), http.StatusBadRequest)
 			return
 		}
-		// extract the user userId from the token
+		
 		userId, err := ExtractId(token)
 		if err != nil {
 			returnJsonError(w, err, http.StatusBadRequest)
 			return
 		}
-		// get the course userId from the request body
+		
 		var body struct {
 			CourseId int `json:"courseId"`
 		}
@@ -519,7 +718,7 @@ func main() {
 			returnJsonError(w, err, http.StatusBadRequest)
 			return
 		}
-		// register the user to the course
+		
 		err = RemoveUserFromCourse(userId, body.CourseId, client)
 		if err != nil {
 			returnJsonError(w, err, http.StatusInternalServerError)
@@ -532,7 +731,6 @@ func main() {
 		})
 	})
 
-	// read in the config file if this is a local environment
 	if platformConfig.LocalStart == true {
 		fmt.Println("Server started on port 8080")
 		log.Fatalln(http.ListenAndServe(":8080", nil))
@@ -543,5 +741,4 @@ func main() {
 		server := &http.Server{Addr: addr}
 		log.Fatalln(server.ListenAndServe())
 	}
-
 }

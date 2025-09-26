@@ -1,0 +1,28 @@
+query progress_event_data($userId: Int!, $eventIds: [Int!]) {
+  progress(
+    order_by: [
+      { path: desc }
+      { eventId: desc }
+      { grade: desc }
+      { createdAt: desc }
+    ]
+    where: {
+      userId: { _eq: $userId }
+      _or: [
+        { event: { parentId: { _in: $eventIds } } }
+        { eventId: { _in: $eventIds } }
+      ]
+      object: { type: { _eq: "exercise" } }
+    }
+  ) {
+    id
+    path
+    grade
+    isDone
+    eventId
+    object {
+      name
+      type
+    }
+  }
+}
